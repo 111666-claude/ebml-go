@@ -149,6 +149,7 @@ func TestBlockReader(t *testing.T) {
 											Data:        [][]byte{{0x07}},
 										},
 									},
+									ReferenceBlock: []int64{-20},
 								},
 							},
 						},

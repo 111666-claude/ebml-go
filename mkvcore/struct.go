@@ -21,6 +21,7 @@ import (
 type simpleBlockGroup struct {
 	Block             []ebml.Block `ebml:"Block"`
 	ReferencePriority uint64       `ebml:"ReferencePriority"`
+	ReferenceBlock    []int64      `ebml:"ReferenceBlock"`
 }
 
 type simpleBlockCluster struct {
