@@ -26,6 +26,31 @@ type blockReader struct {
 	trackEntry TrackEntry
 }
 
+// defaultTimecodeScale is the Matroska default value of Segment.Info.
+// TimecodeScale in nanoseconds per timecode tick (1 ms).
+const defaultTimecodeScale uint64 = 1000000
+
+// laceFrameTimecode returns the timecode, in the Segment timecode unit, of
+// the i-th frame (zero-based) of a laced block whose first frame is at
+// blockTimecode. The per-frame duration is derived from the track
+// DefaultDuration (nanoseconds) and the Segment TimecodeScale (nanoseconds
+// per timecode tick).
+//
+// When the duration is not an integer number of timecode ticks, each frame
+// offset is computed independently from its frame index
+// (i * DefaultDuration / TimecodeScale) and rounded half-up, instead of
+// accumulating a rounded per-frame delta. This keeps the rounding error
+// bounded within a single block, prevents a drift from growing across
+// blocks and clusters, and guarantees monotonically non-decreasing
+// timecodes. The caller must pass a non-zero timecodeScale.
+func laceFrameTimecode(blockTimecode int64, i int, defaultDuration, timecodeScale uint64) int64 {
+	if defaultDuration == 0 || i == 0 {
+		return blockTimecode
+	}
+	offset := (uint64(i)*defaultDuration + timecodeScale/2) / timecodeScale
+	return blockTimecode + int64(offset)
+}
+
 func (r *blockReader) Read() (b []byte, keyframe bool, timestamp int64, err error) {
 	frame, ok := <-r.f
 	if !ok {
@@ -65,6 +90,9 @@ func NewSimpleBlockReader(r io.Reader, opts ...BlockReaderOption) ([]BlockReadCl
 
 	var header struct {
 		Segment struct {
+			Info struct {
+				TimecodeScale uint64 `ebml:"TimecodeScale"`
+			} `ebml:"Info"`
 			Tracks struct {
 				TrackEntry []TrackEntry
 			} `ebml:"Tracks,stop"`
@@ -74,6 +102,14 @@ func NewSimpleBlockReader(r io.Reader, opts ...BlockReaderOption) ([]BlockReadCl
 	case ebml.ErrReadStopped:
 	default:
 		return nil, err
+	}
+
+	// TimecodeScale is optional; the Matroska default is 1,000,000 ns
+	// (1 timecode tick = 1 ms). A zero value is invalid and treated as
+	// the default to avoid division by zero.
+	timecodeScale := header.Segment.Info.TimecodeScale
+	if timecodeScale == 0 {
+		timecodeScale = defaultTimecodeScale
 	}
 
 	var ws []BlockReadCloserWithTrackEntry
@@ -154,12 +190,16 @@ func NewSimpleBlockReader(r io.Reader, opts ...BlockReaderOption) ([]BlockReadCl
 				b.Keyframe = bg.ReferencePriority != 0
 			}
 			r := br[b.TrackNumber]
+			blockTimecode := int64(timecode) + int64(b.Timecode)
+			defaultDuration := r.trackEntry.DefaultDuration
 			for l := range b.Data {
 				frame := &frame{
 					trackNumber: b.TrackNumber,
 					keyframe:    b.Keyframe,
-					timestamp:   int64(timecode) + int64(b.Timecode),
-					b:           b.Data[l],
+					timestamp: laceFrameTimecode(
+						blockTimecode, l, defaultDuration, timecodeScale,
+					),
+					b: b.Data[l],
 				}
 				select {
 				case r.f <- frame:

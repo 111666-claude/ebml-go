@@ -455,3 +455,312 @@ func TestBlockReader_WithOnFatalHandler(t *testing.T) {
 		t.Error("Timeout")
 	}
 }
+
+// TestBlockReader_LacingTimestamp verifies that frames inside a laced block
+// get per-frame timestamps derived from the track DefaultDuration and the
+// Segment TimecodeScale, instead of all frames sharing the block timestamp.
+func TestBlockReader_LacingTimestamp(t *testing.T) {
+	type testMkvHeader struct {
+		Segment flexSegment `ebml:"Segment"`
+	}
+	testCases := map[string]struct {
+		timecodeScale        uint64
+		trackEntries         []interface{}
+		clusters             []simpleBlockCluster
+		expectedTrackEntries []TrackEntry
+		expected             [][]frame
+	}{
+		"ThreeFrameLacingAndInterleavedTrack": {
+			// Default TimecodeScale (1 tick = 1 ms), 40 ms per frame.
+			timecodeScale: 1000000,
+			trackEntries: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1), "DefaultDuration": uint64(40000000)},
+				map[string]interface{}{"TrackNumber": uint(2), "DefaultDuration": uint64(20000000)},
+			},
+			clusters: []simpleBlockCluster{
+				{
+					Timecode: uint64(100),
+					SimpleBlock: []ebml.Block{
+						{
+							// Three Xiph-laced frames at 100, 140, 180 ms.
+							TrackNumber: 1,
+							Timecode:    int16(0),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x01}, {0x02}, {0x03}},
+						},
+						{
+							// Interleaved single frame of the other track.
+							TrackNumber: 2,
+							Timecode:    int16(10),
+							Keyframe:    true,
+							Data:        [][]byte{{0x11}},
+						},
+						{
+							// Three EBML-laced frames including a negative
+							// relative block timecode: 90, 130, 170 ms.
+							TrackNumber: 1,
+							Timecode:    int16(-10),
+							Lacing:      ebml.LacingEBML,
+							Data:        [][]byte{{0x04}, {0x05}, {0x06}},
+						},
+					},
+				},
+				{
+					// Cross-cluster laced block: 300, 340, 380 ms.
+					Timecode: uint64(300),
+					SimpleBlock: []ebml.Block{
+						{
+							TrackNumber: 1,
+							Timecode:    int16(0),
+							Keyframe:    true,
+							Lacing:      ebml.LacingFixed,
+							Data:        [][]byte{{0x07}, {0x08}, {0x09}},
+						},
+					},
+				},
+			},
+			expectedTrackEntries: []TrackEntry{
+				{TrackNumber: 1, DefaultDuration: 40000000},
+				{TrackNumber: 2, DefaultDuration: 20000000},
+			},
+			expected: [][]frame{
+				{
+					{keyframe: true, timestamp: 100, b: []byte{0x01}},
+					{keyframe: true, timestamp: 140, b: []byte{0x02}},
+					{keyframe: true, timestamp: 180, b: []byte{0x03}},
+					{keyframe: false, timestamp: 90, b: []byte{0x04}},
+					{keyframe: false, timestamp: 130, b: []byte{0x05}},
+					{keyframe: false, timestamp: 170, b: []byte{0x06}},
+					{keyframe: true, timestamp: 300, b: []byte{0x07}},
+					{keyframe: true, timestamp: 340, b: []byte{0x08}},
+					{keyframe: true, timestamp: 380, b: []byte{0x09}},
+				},
+				{
+					{keyframe: true, timestamp: 110, b: []byte{0x11}},
+				},
+			},
+		},
+		"NonDivisibleRounding": {
+			// 2 ms ticks; DefaultDuration 10,000,000 ns = 5 ticks per frame,
+			// while 7,000,000 ns = 3.5 ticks must round half-up per frame
+			// without accumulating across blocks.
+			timecodeScale: 2000000,
+			trackEntries: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1), "DefaultDuration": uint64(7000000)},
+				map[string]interface{}{"TrackNumber": uint(2), "DefaultDuration": uint64(10000000)},
+			},
+			clusters: []simpleBlockCluster{
+				{
+					Timecode: uint64(10),
+					SimpleBlock: []ebml.Block{
+						{
+							// Block at tick 10: 10, round(13.5)=14,
+							// round(17)=17.
+							TrackNumber: 1,
+							Timecode:    int16(0),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x01}, {0x02}, {0x03}},
+						},
+						{
+							// Other track: 20, 25, 30 ticks.
+							TrackNumber: 2,
+							Timecode:    int16(10),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x11}, {0x12}, {0x13}},
+						},
+						{
+							// A second block on track 1 restarts the rounding
+							// from its own base: 30, 34, 37.
+							TrackNumber: 1,
+							Timecode:    int16(20),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x04}, {0x05}, {0x06}},
+						},
+					},
+				},
+			},
+			expectedTrackEntries: []TrackEntry{
+				{TrackNumber: 1, DefaultDuration: 7000000},
+				{TrackNumber: 2, DefaultDuration: 10000000},
+			},
+			expected: [][]frame{
+				{
+					{keyframe: true, timestamp: 10, b: []byte{0x01}},
+					{keyframe: true, timestamp: 14, b: []byte{0x02}},
+					{keyframe: true, timestamp: 17, b: []byte{0x03}},
+					{keyframe: true, timestamp: 30, b: []byte{0x04}},
+					{keyframe: true, timestamp: 34, b: []byte{0x05}},
+					{keyframe: true, timestamp: 37, b: []byte{0x06}},
+				},
+				{
+					{keyframe: true, timestamp: 20, b: []byte{0x11}},
+					{keyframe: true, timestamp: 25, b: []byte{0x12}},
+					{keyframe: true, timestamp: 30, b: []byte{0x13}},
+				},
+			},
+		},
+		"NonDefaultTimecodeScale": {
+			// 100 us ticks (TimecodeScale = 100,000 ns);
+			// DefaultDuration 250,000 ns = 2.5 ticks per frame.
+			timecodeScale: 100000,
+			trackEntries: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1), "DefaultDuration": uint64(250000)},
+			},
+			clusters: []simpleBlockCluster{
+				{
+					Timecode: uint64(1000),
+					SimpleBlock: []ebml.Block{
+						{
+							// 1000, round(1002.5)=1003, round(1005)=1005.
+							TrackNumber: 1,
+							Timecode:    int16(0),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x01}, {0x02}, {0x03}},
+						},
+					},
+				},
+				{
+					// Cross-cluster block restarts from its own base.
+					Timecode: uint64(2000),
+					SimpleBlock: []ebml.Block{
+						{
+							TrackNumber: 1,
+							Timecode:    int16(-50),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x04}, {0x05}, {0x06}},
+						},
+					},
+				},
+			},
+			expectedTrackEntries: []TrackEntry{
+				{TrackNumber: 1, DefaultDuration: 250000},
+			},
+			expected: [][]frame{
+				{
+					{keyframe: true, timestamp: 1000, b: []byte{0x01}},
+					{keyframe: true, timestamp: 1003, b: []byte{0x02}},
+					{keyframe: true, timestamp: 1005, b: []byte{0x03}},
+					{keyframe: true, timestamp: 1950, b: []byte{0x04}},
+					{keyframe: true, timestamp: 1953, b: []byte{0x05}},
+					{keyframe: true, timestamp: 1955, b: []byte{0x06}},
+				},
+			},
+		},
+		"NoDefaultDuration": {
+			// Without DefaultDuration, every lace keeps the block timestamp,
+			// matching the legacy behavior for single-frame blocks.
+			timecodeScale: 1000000,
+			trackEntries: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1)},
+			},
+			clusters: []simpleBlockCluster{
+				{
+					Timecode: uint64(100),
+					SimpleBlock: []ebml.Block{
+						{
+							TrackNumber: 1,
+							Timecode:    int16(-10),
+							Keyframe:    true,
+							Lacing:      ebml.LacingXiph,
+							Data:        [][]byte{{0x01}, {0x02}, {0x03}},
+						},
+						{
+							TrackNumber: 1,
+							Timecode:    int16(30),
+							Data:        [][]byte{{0x04}},
+						},
+					},
+				},
+			},
+			expectedTrackEntries: []TrackEntry{
+				{TrackNumber: 1},
+			},
+			expected: [][]frame{
+				{
+					{keyframe: true, timestamp: 90, b: []byte{0x01}},
+					{keyframe: true, timestamp: 90, b: []byte{0x02}},
+					{keyframe: true, timestamp: 90, b: []byte{0x03}},
+					{keyframe: false, timestamp: 130, b: []byte{0x04}},
+				},
+			},
+		},
+	}
+
+	for name, testCase := range testCases {
+		testCase := testCase
+		t.Run(name, func(t *testing.T) {
+			input := testMkvHeader{
+				Segment: flexSegment{
+					Info: map[string]interface{}{
+						"TimecodeScale": testCase.timecodeScale,
+					},
+					Tracks:  flexTracks{TrackEntry: testCase.trackEntries},
+					Cluster: testCase.clusters,
+				},
+			}
+
+			buf := buffercloser.New()
+			if err := ebml.Marshal(&input, buf); err != nil {
+				t.Fatalf("Failed to marshal test data: '%v'", err)
+			}
+			buf.Close()
+
+			rs, err := NewSimpleBlockReader(bytes.NewReader(buf.Bytes()))
+			if err != nil {
+				t.Fatalf("Failed to create BlockReader: '%v'", err)
+			}
+
+			if len(rs) != len(testCase.expected) {
+				t.Fatalf("Number of the returned reader (%d) must be same as the number of TrackEntry (%d)",
+					len(rs), len(testCase.expected))
+			}
+
+			for i, r := range rs {
+				if !reflect.DeepEqual(testCase.expectedTrackEntries[i], r.TrackEntry()) {
+					t.Errorf("Expected TrackEntry[%d]: %v, got: %v",
+						i, testCase.expectedTrackEntries[i], r.TrackEntry())
+				}
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(len(testCase.expected))
+
+			for i, dd := range testCase.expected {
+				i, dd := i, dd
+				go func() {
+					defer wg.Done()
+
+					for _, d := range dd {
+						b, keyframe, timestamp, err := rs[i].Read()
+						if err != nil {
+							t.Errorf("Failed to Read: '%v'", err)
+						}
+						if keyframe != d.keyframe {
+							t.Errorf("Expected keyframe: %v, got: %v", d.keyframe, keyframe)
+						}
+						if timestamp != d.timestamp {
+							t.Errorf("Expected timestamp: %v, got: %v", d.timestamp, timestamp)
+						}
+						if !bytes.Equal(b, d.b) {
+							t.Errorf("Expected bytes: %v, got: %v", d.b, b)
+						}
+					}
+					if _, _, _, err := rs[i].Read(); err != io.EOF {
+						t.Errorf("Expected: EOF, got: %v", err)
+					}
+					if err := rs[i].Close(); err != nil {
+						t.Errorf("Unexpected error: %v", err)
+					}
+				}()
+			}
+
+			wg.Wait()
+		})
+	}
+}
