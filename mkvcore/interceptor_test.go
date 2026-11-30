@@ -30,26 +30,26 @@ func TestMultiTrackBlockSorterMaxPackets(t *testing.T) {
 		"DropOutdated": {
 			BlockSorterDropOutdated,
 			[]frame{
-				{1, false, 9, []byte{3}},
-				{0, false, 10, []byte{1}},
-				{0, false, 11, []byte{2}},
-				{0, false, 16, []byte{4}},
-				{0, false, 17, []byte{5}},
-				{0, false, 18, []byte{6}},
-				{1, false, 18, []byte{8}},
+				{1, false, 9, []byte{3}, nil},
+				{0, false, 10, []byte{1}, nil},
+				{0, false, 11, []byte{2}, nil},
+				{0, false, 16, []byte{4}, nil},
+				{0, false, 17, []byte{5}, nil},
+				{0, false, 18, []byte{6}, nil},
+				{1, false, 18, []byte{8}, nil},
 			},
 		},
 		"WriteOutdated": {
 			BlockSorterWriteOutdated,
 			[]frame{
-				{1, false, 9, []byte{3}},
-				{0, false, 10, []byte{1}},
-				{0, false, 11, []byte{2}},
-				{0, false, 16, []byte{4}},
-				{1, false, 15, []byte{7}},
-				{0, false, 17, []byte{5}},
-				{0, false, 18, []byte{6}},
-				{1, false, 18, []byte{8}},
+				{1, false, 9, []byte{3}, nil},
+				{0, false, 10, []byte{1}, nil},
+				{0, false, 11, []byte{2}, nil},
+				{0, false, 16, []byte{4}, nil},
+				{1, false, 15, []byte{7}, nil},
+				{0, false, 17, []byte{5}, nil},
+				{0, false, 18, []byte{6}, nil},
+				{1, false, 18, []byte{8}, nil},
 			},
 		},
 	} {
@@ -86,17 +86,17 @@ func TestMultiTrackBlockSorterMaxPackets(t *testing.T) {
 			}()
 
 			go func() {
-				ch[0] <- &frame{0, false, 10, []byte{1}}
-				ch[0] <- &frame{0, false, 11, []byte{2}}
+				ch[0] <- &frame{0, false, 10, []byte{1}, nil}
+				ch[0] <- &frame{0, false, 11, []byte{2}, nil}
 				time.Sleep(time.Millisecond)
-				ch[1] <- &frame{1, false, 9, []byte{3}}
+				ch[1] <- &frame{1, false, 9, []byte{3}, nil}
 				time.Sleep(time.Millisecond)
-				ch[0] <- &frame{0, false, 16, []byte{4}}
-				ch[0] <- &frame{0, false, 17, []byte{5}}
-				ch[0] <- &frame{0, false, 18, []byte{6}}
+				ch[0] <- &frame{0, false, 16, []byte{4}, nil}
+				ch[0] <- &frame{0, false, 17, []byte{5}, nil}
+				ch[0] <- &frame{0, false, 18, []byte{6}, nil}
 				time.Sleep(time.Millisecond)
-				ch[1] <- &frame{1, false, 15, []byte{7}} // drop due to maxDelay=2
-				ch[1] <- &frame{1, false, 18, []byte{8}}
+				ch[1] <- &frame{1, false, 15, []byte{7}, nil} // drop due to maxDelay=2
+				ch[1] <- &frame{1, false, 18, []byte{8}, nil}
 				close(ch[0])
 				close(ch[1])
 			}()
@@ -121,26 +121,26 @@ func TestMultiTrackBlockSorterTimescale(t *testing.T) {
 		"DropOutdated": {
 			BlockSorterDropOutdated,
 			[]frame{
-				{0, false, 100, []byte{1}},
-				{0, false, 110, []byte{2}},
-				{1, false, 150, []byte{3}},
-				{0, false, 160, []byte{4}},
-				{0, false, 170, []byte{5}},
-				{0, false, 200, []byte{6}},
-				{1, false, 210, []byte{8}},
+				{0, false, 100, []byte{1}, nil},
+				{0, false, 110, []byte{2}, nil},
+				{1, false, 150, []byte{3}, nil},
+				{0, false, 160, []byte{4}, nil},
+				{0, false, 170, []byte{5}, nil},
+				{0, false, 200, []byte{6}, nil},
+				{1, false, 210, []byte{8}, nil},
 			},
 		},
 		"WriteOutdated": {
 			BlockSorterWriteOutdated,
 			[]frame{
-				{0, false, 100, []byte{1}},
-				{0, false, 110, []byte{2}},
-				{1, false, 150, []byte{3}},
-				{1, false, 90, []byte{7}},
-				{0, false, 160, []byte{4}},
-				{0, false, 170, []byte{5}},
-				{0, false, 200, []byte{6}},
-				{1, false, 210, []byte{8}},
+				{0, false, 100, []byte{1}, nil},
+				{0, false, 110, []byte{2}, nil},
+				{1, false, 150, []byte{3}, nil},
+				{1, false, 90, []byte{7}, nil},
+				{0, false, 160, []byte{4}, nil},
+				{0, false, 170, []byte{5}, nil},
+				{0, false, 200, []byte{6}, nil},
+				{1, false, 210, []byte{8}, nil},
 			},
 		},
 	} {
@@ -177,17 +177,17 @@ func TestMultiTrackBlockSorterTimescale(t *testing.T) {
 			}()
 
 			go func() {
-				ch[0] <- &frame{0, false, 100, []byte{1}}
-				ch[0] <- &frame{0, false, 110, []byte{2}}
+				ch[0] <- &frame{0, false, 100, []byte{1}, nil}
+				ch[0] <- &frame{0, false, 110, []byte{2}, nil}
 				time.Sleep(time.Millisecond)
-				ch[1] <- &frame{1, false, 150, []byte{3}}
+				ch[1] <- &frame{1, false, 150, []byte{3}, nil}
 				time.Sleep(time.Millisecond)
-				ch[0] <- &frame{0, false, 160, []byte{4}}
-				ch[0] <- &frame{0, false, 170, []byte{5}}
-				ch[0] <- &frame{0, false, 200, []byte{6}}
+				ch[0] <- &frame{0, false, 160, []byte{4}, nil}
+				ch[0] <- &frame{0, false, 170, []byte{5}, nil}
+				ch[0] <- &frame{0, false, 200, []byte{6}, nil}
 				time.Sleep(time.Millisecond)
-				ch[1] <- &frame{1, false, 90, []byte{7}} // maybe dropped due to WithMaxTimescaleDelay=100
-				ch[1] <- &frame{1, false, 210, []byte{8}}
+				ch[1] <- &frame{1, false, 90, []byte{7}, nil} // maybe dropped due to WithMaxTimescaleDelay=100
+				ch[1] <- &frame{1, false, 210, []byte{8}, nil}
 				close(ch[0])
 				close(ch[1])
 			}()
@@ -232,8 +232,8 @@ func BenchmarkMultiTrackBlockSorter(b *testing.B) {
 
 	go func() {
 		for i := 0; i < b.N; i++ {
-			ch[0] <- &frame{0, false, int64(i), []byte{1, 2, 3, 4}}
-			ch[1] <- &frame{1, false, int64(i) + 5, []byte{2, 3, 4, 5}}
+			ch[0] <- &frame{0, false, int64(i), []byte{1, 2, 3, 4}, nil}
+			ch[1] <- &frame{1, false, int64(i) + 5, []byte{2, 3, 4, 5}, nil}
 		}
 		close(ch[0])
 		close(ch[1])

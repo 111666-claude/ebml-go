@@ -238,6 +238,58 @@ func TestUnmarshal_Convert(t *testing.T) {
 	}
 }
 
+func TestUnmarshal_Ptr(t *testing.T) {
+	intVal := func(v int64) *int64 { return &v }
+	uintVal := func(v uint64) *uint64 { return &v }
+
+	cases := map[string]struct {
+		b        []byte
+		expected interface{}
+	}{
+		"Int64ToInt64Ptr": {
+			[]byte{0xFB, 0x81, 0xFF},
+			struct {
+				ReferenceBlock *int64 `ebml:"ReferenceBlock"`
+			}{intVal(-1)},
+		},
+		"Int64ToInt64PtrPositive": {
+			[]byte{0x75, 0xA2, 0x82, 0x01, 0x2C},
+			struct {
+				DiscardPadding *int64 `ebml:"DiscardPadding"`
+			}{intVal(300)},
+		},
+		"UInt64ToUInt64Ptr": {
+			[]byte{0x42, 0x87, 0x81, 0x02},
+			struct {
+				DocTypeVersion *uint64 `ebml:"EBMLDocTypeVersion"`
+			}{uintVal(2)},
+		},
+		"AbsentElementKeepsNil": {
+			[]byte{0x42, 0x87, 0x81, 0x02},
+			struct {
+				DocTypeVersion uint64 `ebml:"EBMLDocTypeVersion"`
+				ReferenceBlock *int64 `ebml:"ReferenceBlock"`
+			}{2, nil},
+		},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			runForEachReader(t, c.b, func(t *testing.T, r func() io.Reader) {
+				ret := reflect.New(reflect.ValueOf(c.expected).Type())
+				if err := Unmarshal(r(), ret.Interface()); err != nil {
+					t.Fatalf("Unexpected error: '%v'\n", err)
+				}
+
+				if !reflect.DeepEqual(c.expected, ret.Elem().Interface()) {
+					t.Errorf("Expected unmarshal result: %v, got %v",
+						c.expected, ret.Elem().Interface())
+				}
+			})
+		})
+	}
+}
+
 func TestUnmarshal_OptionError(t *testing.T) {
 	errExpected := errors.New("an error")
 	err := Unmarshal(&bytes.Buffer{}, &struct{}{},

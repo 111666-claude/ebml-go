@@ -27,6 +27,20 @@ type BlockReader interface {
 	Read() (b []byte, keyframe bool, timestamp int64, err error)
 }
 
+// BlockReaderWithDiscardPadding is a BlockReader which also reports
+// DiscardPadding metadata of BlockGroup frames.
+type BlockReaderWithDiscardPadding interface {
+	BlockReader
+	// ReadWithDiscardPadding reads a block from the connected Matroska reader
+	// together with its DiscardPadding metadata.
+	// discardPadding is in nanoseconds; a positive value means that padding
+	// at the end of the block must be discarded after decoding, and a negative
+	// value means padding at the beginning of the block.
+	// discardPadding is nil if the frame has no DiscardPadding element,
+	// i.e. frames read from SimpleBlock or from BlockGroup without the element.
+	ReadWithDiscardPadding() (b []byte, keyframe bool, timestamp int64, discardPadding *int64, err error)
+}
+
 // BlockCloser is a Matroska closer interface.
 type BlockCloser interface {
 	// Close the stream frame writer.
@@ -55,4 +69,20 @@ type TrackEntryGetter interface {
 type BlockReadCloserWithTrackEntry interface {
 	BlockReadCloser
 	TrackEntryGetter
+}
+
+// BlockReadCloserWithDiscardPadding groups BlockReadCloserWithTrackEntry
+// and DiscardPadding-aware reading.
+// (BlockReaderWithDiscardPadding is not embedded to keep compatibility
+// with Go versions before 1.14, which reject overlapping methods.)
+type BlockReadCloserWithDiscardPadding interface {
+	BlockReadCloserWithTrackEntry
+	// ReadWithDiscardPadding reads a block from the connected Matroska reader
+	// together with its DiscardPadding metadata.
+	// discardPadding is in nanoseconds; a positive value means that padding
+	// at the end of the block must be discarded after decoding, and a negative
+	// value means padding at the beginning of the block.
+	// discardPadding is nil if the frame has no DiscardPadding element,
+	// i.e. frames read from SimpleBlock or from BlockGroup without the element.
+	ReadWithDiscardPadding() (b []byte, keyframe bool, timestamp int64, discardPadding *int64, err error)
 }

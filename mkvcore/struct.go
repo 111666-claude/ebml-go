@@ -21,6 +21,7 @@ import (
 type simpleBlockGroup struct {
 	Block             []ebml.Block `ebml:"Block"`
 	ReferencePriority uint64       `ebml:"ReferencePriority"`
+	DiscardPadding    *int64       `ebml:"DiscardPadding,omitempty"`
 }
 
 type simpleBlockCluster struct {

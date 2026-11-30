@@ -26,12 +26,19 @@ type blockReader struct {
 	trackEntry TrackEntry
 }
 
+var _ BlockReadCloserWithDiscardPadding = &blockReader{}
+
 func (r *blockReader) Read() (b []byte, keyframe bool, timestamp int64, err error) {
+	b, keyframe, timestamp, _, err = r.ReadWithDiscardPadding()
+	return
+}
+
+func (r *blockReader) ReadWithDiscardPadding() (b []byte, keyframe bool, timestamp int64, discardPadding *int64, err error) {
 	frame, ok := <-r.f
 	if !ok {
-		return nil, false, 0, io.EOF
+		return nil, false, 0, nil, io.EOF
 	}
-	return frame.b, frame.keyframe, frame.timestamp, nil
+	return frame.b, frame.keyframe, frame.timestamp, frame.discardPadding, nil
 }
 
 func (r *blockReader) Close() error {
@@ -46,6 +53,9 @@ func (r *blockReader) TrackEntry() TrackEntry {
 // NewSimpleBlockReader creates BlockReadCloserWithTrackEntry for each track specified as tracks argument.
 // It reads SimpleBlock-s and BlockGroup.Block-s. Any optional data in BlockGroup are dropped.
 // If you need full data, consider implementing a custom reader using ebml.Unmarshal.
+//
+// The returned readers also implement BlockReadCloserWithDiscardPadding;
+// use ReadWithDiscardPadding to receive DiscardPadding metadata of BlockGroup frames.
 //
 // Note that, keyframe flag from BlockGroup.Block may be incorrect.
 // If you have knowledge about this, please consider fixing it.
@@ -92,6 +102,7 @@ func NewSimpleBlockReader(r io.Reader, opts ...BlockReaderOption) ([]BlockReadCl
 	type blockGroup struct {
 		Block             ebml.Block
 		ReferencePriority uint64
+		DiscardPadding    *int64
 	}
 	type clusterReader struct {
 		Timecode    uint64
@@ -114,6 +125,7 @@ func NewSimpleBlockReader(r io.Reader, opts ...BlockReaderOption) ([]BlockReadCl
 	L_READ:
 		for {
 			var b *ebml.Block
+			var discardPadding *int64
 			select {
 			case block, ok := <-blockCh:
 				if !ok {
@@ -136,14 +148,16 @@ func NewSimpleBlockReader(r io.Reader, opts ...BlockReaderOption) ([]BlockReadCl
 				// FIXME: This may be wrong.
 				//        ReferencePriority == 0 means that the frame is not referenced.
 				b.Keyframe = bg.ReferencePriority != 0
+				discardPadding = bg.DiscardPadding
 			}
 			r := br[b.TrackNumber]
 			for l := range b.Data {
 				frame := &frame{
-					trackNumber: b.TrackNumber,
-					keyframe:    b.Keyframe,
-					timestamp:   int64(c.Cluster.Timecode) + int64(b.Timecode),
-					b:           b.Data[l],
+					trackNumber:    b.TrackNumber,
+					keyframe:       b.Keyframe,
+					timestamp:      int64(c.Cluster.Timecode) + int64(b.Timecode),
+					b:              b.Data[l],
+					discardPadding: discardPadding,
 				}
 				select {
 				case r.f <- frame:

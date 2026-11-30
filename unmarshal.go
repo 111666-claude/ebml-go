@@ -232,6 +232,12 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 				vnext = vr
 			} else {
 				if vnext.IsValid() && vnext.CanSet() {
+					if vnext.Kind() == reflect.Ptr {
+						// Allocate the value only if the element exists
+						// to keep nil meaning that the element is not present.
+						vnext.Set(reflect.New(vnext.Type().Elem()))
+						vnext = vnext.Elem()
+					}
 					switch {
 					case vr.Type() == vnext.Type():
 						vnext.Set(vr)

@@ -36,10 +36,11 @@ type blockWriter struct {
 }
 
 type frame struct {
-	trackNumber uint64
-	keyframe    bool
-	timestamp   int64
-	b           []byte
+	trackNumber    uint64
+	keyframe       bool
+	timestamp      int64
+	b              []byte
+	discardPadding *int64
 }
 
 func (w *blockWriter) Write(keyframe bool, timestamp int64, b []byte) (int, error) {
