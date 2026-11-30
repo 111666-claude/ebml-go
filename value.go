@@ -46,7 +46,8 @@ var ErrOutOfRange = errors.New("out of range")
 // valueDecoder is a value decoder sharing internal buffer.
 // Member functions must not called concurrently.
 type valueDecoder struct {
-	bs [1]byte
+	bs         [1]byte
+	rawVIntBuf [8]byte
 }
 
 func (d *valueDecoder) decode(t DataType, r io.Reader, n uint64) (interface{}, error) {
@@ -77,6 +78,73 @@ func (d *valueDecoder) readDataSize(r io.Reader) (uint64, int, error) {
 	return v, n, err
 }
 
+// readRawVUInt reads a VINT and returns both its decoded value and the exact
+// bytes that encoded it, so an unknown element can be re-emitted with its
+// original ID and data-size encoding. A truncated VINT returns
+// io.ErrUnexpectedEOF.
+func (d *valueDecoder) readRawVUInt(r io.Reader) (uint64, []byte, int, error) {
+	v, n, err := d.readVUInt(r)
+	if err != nil {
+		return 0, nil, n, err
+	}
+	raw := make([]byte, n)
+	copy(raw, d.rawVIntBuf[:n])
+	return v, raw, n, nil
+}
+
+// decodeVIntValue decodes an EBML VINT from its raw bytes, stripping the
+// length marker. It is used for diagnostic messages on unknown elements.
+func decodeVIntValue(b []byte) uint64 {
+	if len(b) == 0 {
+		return 0
+	}
+	var v uint64
+	switch {
+	case b[0]&0x80 != 0:
+		v = uint64(b[0] & 0x7F)
+	case b[0]&0x40 != 0:
+		v = uint64(b[0] & 0x3F)
+	case b[0]&0x20 != 0:
+		v = uint64(b[0] & 0x1F)
+	case b[0]&0x10 != 0:
+		v = uint64(b[0] & 0x0F)
+	case b[0]&0x08 != 0:
+		v = uint64(b[0] & 0x07)
+	case b[0]&0x04 != 0:
+		v = uint64(b[0] & 0x03)
+	case b[0]&0x02 != 0:
+		v = uint64(b[0] & 0x01)
+	default:
+		v = 0
+	}
+	for _, c := range b[1:] {
+		v = v<<8 | uint64(c)
+	}
+	return v
+}
+
+// isUnknownSizeVINT reports whether the raw bytes are an EBML "unknown size"
+// (indefinite) VINT: the all-ones value for the VINT's width. This must be
+// checked on the raw bytes because the decoded value only equals the 8-byte
+// SizeUnknown constant at the maximum width.
+func isUnknownSizeVINT(b []byte) bool {
+	n := len(b)
+	if n == 0 || n > 8 {
+		return false
+	}
+	// First byte: length-marker bits set and all data bits set, e.g. 0xFF for
+	// width 1, 0x7F for width 2, 0x3F for width 3 ...
+	if b[0] != byte(0xFF>>uint(n-1)) {
+		return false
+	}
+	for _, c := range b[1:] {
+		if c != 0xFF {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *valueDecoder) readVUInt(r io.Reader) (uint64, int, error) {
 	bytesRead, err := r.Read(d.bs[:])
 	switch err {
@@ -86,6 +154,7 @@ func (d *valueDecoder) readVUInt(r io.Reader) (uint64, int, error) {
 	default:
 		return 0, bytesRead, err
 	}
+	d.rawVIntBuf[0] = d.bs[0]
 
 	var vc int
 	var value uint64
@@ -132,6 +201,7 @@ func (d *valueDecoder) readVUInt(r io.Reader) (uint64, int, error) {
 			return 0, bytesRead, err
 		}
 		bytesRead += n
+		d.rawVIntBuf[bytesRead-1] = d.bs[0]
 		value = value<<8 | uint64(d.bs[0])
 		vc--
 	}

@@ -113,21 +113,46 @@ func deepIsZero(v reflect.Value) bool {
 func marshalImpl(vo reflect.Value, w io.Writer, pos uint64, parent *Element, options *MarshalOptions) (uint64, error) {
 	var l int
 	var tagFieldFunc func(int) (*structTag, reflect.Value, error)
+	// unknownHolder is the `ebml:",unknown"` []UnknownElement field, if any.
+	// Unknown elements are written back at the position captured on reading,
+	// anchored before the following known sibling field.
+	var unknownHolder reflect.Value
 
 	switch vo.Kind() {
 	case reflect.Struct:
 		l = vo.NumField()
-		tagFieldFunc = func(i int) (*structTag, reflect.Value, error) {
+		// Resolve and validate every struct tag up front so the unknown holder
+		// is known before any field is written (leading unknowns anchor before
+		// the first known field).
+		parsedTags := make([]*structTag, l)
+		for i := 0; i < l; i++ {
 			tag := &structTag{}
 			tn := vo.Type().Field(i)
 			if n, ok := tn.Tag.Lookup("ebml"); ok {
 				var err error
 				if tag, err = parseTag(n); err != nil {
-					return nil, reflect.Value{}, err
+					return pos, err
 				}
 			}
-			if tag.name == "" {
+			if tag.unknown {
+				fv := vo.Field(i)
+				if fv.Type() != unknownElementType {
+					return pos, wrapErrorf(
+						ErrIncompatibleType,
+						"marshalling unknown elements from %s: field must be %s",
+						fv.Type(), unknownElementType,
+					)
+				}
+				unknownHolder = fv
+			} else if tag.name == "" {
 				tag.name = tn.Name
+			}
+			parsedTags[i] = tag
+		}
+		tagFieldFunc = func(i int) (*structTag, reflect.Value, error) {
+			tag := parsedTags[i]
+			if tag.unknown {
+				return tag, reflect.Value{}, nil
 			}
 			return tag, vo.Field(i), nil
 		}
@@ -145,9 +170,44 @@ func marshalImpl(vo reflect.Value, w io.Writer, pos uint64, parent *Element, opt
 		return pos, ErrIncompatibleType
 	}
 
+	// flushUnknowns writes captured unknown elements whose following sibling
+	// is field index beforeField. Raw bytes are emitted verbatim, preserving
+	// the original ID, data-size encoding and payload.
+	flushUnknowns := func(beforeField int) error {
+		if !unknownHolder.IsValid() || unknownHolder.IsNil() {
+			return nil
+		}
+		unknowns := unknownHolder.Interface().([]UnknownElement)
+		for _, ue := range unknowns {
+			if ue.beforeField != beforeField {
+				continue
+			}
+			for _, chunk := range [][]byte{ue.ID, ue.SizeHeader, ue.Payload} {
+				if len(chunk) == 0 {
+					continue
+				}
+				n, err := w.Write(chunk)
+				if err != nil {
+					return err
+				}
+				pos += uint64(n)
+			}
+		}
+		return nil
+	}
+
 	for i := 0; i < l; i++ {
 		tag, vn, err := tagFieldFunc(i)
 		if err != nil {
+			return pos, err
+		}
+		if tag.unknown {
+			// Holder field; its contents are flushed through anchors.
+			continue
+		}
+
+		// Write back any unknown elements anchored before this field.
+		if err := flushUnknowns(i); err != nil {
 			return pos, err
 		}
 
@@ -297,6 +357,12 @@ func marshalImpl(vo reflect.Value, w io.Writer, pos uint64, parent *Element, opt
 			if err != nil {
 				return pos, err
 			}
+		}
+	}
+	if vo.Kind() == reflect.Struct {
+		// Unknown elements with no following known sibling.
+		if err := flushUnknowns(vo.NumField()); err != nil {
+			return pos, err
 		}
 	}
 	return pos, nil

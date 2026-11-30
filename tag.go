@@ -26,6 +26,7 @@ type structTag struct {
 	size      uint64
 	omitEmpty bool
 	stop      bool
+	unknown   bool
 }
 
 // ErrEmptyTag means that a tag string has empty item.
@@ -56,6 +57,8 @@ func parseTag(rawtag string) (*structTag, error) {
 				tag.size = SizeUnknown
 			case "stop":
 				tag.stop = true
+			case "unknown":
+				tag.unknown = true
 			default:
 				return nil, wrapErrorf(ErrInvalidTag, "parsing \"%s\"", t)
 			}

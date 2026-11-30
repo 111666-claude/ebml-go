@@ -33,8 +33,17 @@ var ErrIncompatibleType = errors.New("marshal/unmarshal to incompatible type")
 // ErrInvalidElementSize means that an element has inconsistent size. e.g. element size is larger than its parent element size.
 var ErrInvalidElementSize = errors.New("invalid element size")
 
+// ErrIndefiniteUnknownElement means that an unknown element has an unknown
+// (indefinite) data size and therefore cannot be captured losslessly inside a
+// fixed-length Master element.
+var ErrIndefiniteUnknownElement = errors.New("unknown element has indefinite size")
+
 // ErrReadStopped is returned if unmarshaler finished to read element which has stop tag.
 var ErrReadStopped = errors.New("read stopped")
+
+// unknownElementType is the reflect.Type of the slice field which captures
+// unknown elements for lossless round-trip (`ebml:",unknown"`).
+var unknownElementType = reflect.TypeOf([]UnknownElement{})
 
 // Unmarshal EBML stream.
 func Unmarshal(r io.Reader, val interface{}, opts ...UnmarshalOption) error {
@@ -82,10 +91,15 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 
 	var mapOut bool
 	type fieldDef struct {
-		v    reflect.Value
-		stop bool
+		v     reflect.Value
+		index int
+		stop  bool
 	}
 	fieldMap := make(map[ElementType]fieldDef)
+	// unknownHolder is the `ebml:",unknown"` []UnknownElement field, if any.
+	// Its presence switches unknown-element handling from strict/ignore
+	// semantics to lossless capture.
+	var unknownHolder reflect.Value
 	switch vo.Kind() {
 	case reflect.Struct:
 		for i := 0; i < vo.NumField(); i++ {
@@ -93,6 +107,7 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 				v: vo.Field(i),
 			}
 			var name string
+			var unknown bool
 			if n, ok := vo.Type().Field(i).Tag.Lookup("ebml"); ok {
 				t, err := parseTag(n)
 				if err != nil {
@@ -100,6 +115,18 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 				}
 				name = t.name
 				f.stop = t.stop
+				unknown = t.unknown
+			}
+			if unknown {
+				if f.v.Type() != unknownElementType {
+					return nil, wrapErrorf(
+						ErrIncompatibleType,
+						"unmarshalling unknown elements into %s: field must be %s",
+						f.v.Type(), unknownElementType,
+					)
+				}
+				unknownHolder = f.v
+				continue
 			}
 			if name == "" {
 				name = vo.Type().Field(i).Name
@@ -108,20 +135,41 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 			if err != nil {
 				return nil, err
 			}
+			f.index = i
 			fieldMap[t] = f
 		}
 	case reflect.Map:
 		mapOut = true
 	}
 
+	// pendingUnknowns accumulates unknown elements encountered since the last
+	// known sibling. When the next known sibling starts, they are anchored
+	// before it; anything left at the Master end is anchored after the last
+	// sibling.
+	var pendingUnknowns []UnknownElement
+	flushUnknowns := func(beforeField int) {
+		if !unknownHolder.IsValid() || len(pendingUnknowns) == 0 {
+			pendingUnknowns = nil
+			return
+		}
+		for i := range pendingUnknowns {
+			pendingUnknowns[i].beforeField = beforeField
+		}
+		unknownHolder.Set(reflect.AppendSlice(unknownHolder, reflect.ValueOf(pendingUnknowns)))
+		pendingUnknowns = nil
+	}
+
 	for {
 		r.Reset()
 
 		var headerSize uint64
-		e, nb, err := vd.readVUInt(r)
-		headerSize += uint64(nb)
+		e, idBytes, idLen, err := vd.readRawVUInt(r)
+		headerSize += uint64(idLen)
 		if err != nil {
-			if nb == 0 && err == io.ErrUnexpectedEOF {
+			if idLen == 0 && err == io.ErrUnexpectedEOF {
+				if vo.Kind() == reflect.Struct {
+					flushUnknowns(vo.NumField())
+				}
 				return nil, io.EOF
 			}
 			if options.ignoreUnknown {
@@ -131,6 +179,15 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 		}
 		v, ok := revTable[uint32(e)]
 		if !ok {
+			if unknownHolder.IsValid() {
+				ue, uerr := readUnknownElement(vd, r, idBytes, n, pos, pos0)
+				if uerr != nil {
+					return nil, uerr
+				}
+				pendingUnknowns = append(pendingUnknowns, ue)
+				pos += ue.TotalSize()
+				continue
+			}
 			if options.ignoreUnknown {
 				r.RollbackTo(1)
 				pos++
@@ -139,10 +196,13 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 			return nil, wrapErrorf(ErrUnknownElement, "unmarshalling element 0x%x", e)
 		}
 
-		size, nb, err := vd.readDataSize(r)
-		headerSize += uint64(nb)
+		size, sizeLen, err := vd.readDataSize(r)
+		headerSize += uint64(sizeLen)
 
-		if n != SizeUnknown && pos+headerSize+size > pos0+uint64(n) {
+		// An unknown-size element has no declared bound to validate; it is
+		// either handled by the streaming Master early-return below or read
+		// until the parent limit.
+		if size != SizeUnknown && n != SizeUnknown && pos+headerSize+size > pos0+uint64(n) {
 			err = ErrInvalidElementSize
 		}
 
@@ -162,6 +222,9 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 				vnext = vn.v
 			}
 			stopHere = vn.stop
+			// Unknown siblings read before this field must be written back
+			// before it.
+			flushUnknowns(vn.index)
 		}
 
 		var chanSend reflect.Value
@@ -183,7 +246,7 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 		switch v.t {
 		case DataTypeMaster:
 			if v.top && depth > 1 {
-				b := bytes.Join([][]byte{table[v.e].b, encodeDataSize(size, uint64(nb))}, []byte{})
+				b := bytes.Join([][]byte{table[v.e].b, encodeDataSize(size, uint64(sizeLen))}, []byte{})
 				return bytes.NewBuffer(b), io.EOF
 			}
 			var vn reflect.Value
@@ -287,9 +350,52 @@ func (vd *valueDecoder) readElement(r0 io.Reader, n int64, vo reflect.Value, dep
 
 		pos += headerSize + size
 		if stopHere {
+			if vo.Kind() == reflect.Struct {
+				flushUnknowns(vo.NumField())
+			}
 			return nil, ErrReadStopped
 		}
 	}
+}
+
+// readUnknownElement reads one unknown element verbatim. The Element ID has
+// already been read into idBytes. It validates the data-size VINT and the
+// declared bounds against the enclosing Master so that a corrupt element can
+// never swallow following siblings; no byte scanning is performed.
+func readUnknownElement(vd *valueDecoder, r io.Reader, idBytes []byte, parentSize int64, pos, pos0 uint64) (UnknownElement, error) {
+	ue := UnknownElement{ID: idBytes}
+
+	size, sizeBytes, _, err := vd.readRawVUInt(r)
+	if err != nil {
+		return UnknownElement{}, wrapErrorf(err, "reading unknown element 0x%x size", decodeVIntValue(idBytes))
+	}
+	ue.SizeHeader = sizeBytes
+	headerSize := uint64(len(idBytes) + len(sizeBytes))
+
+	// Indefinite size cannot be preserved inside a fixed-length Master.
+	if isUnknownSizeVINT(sizeBytes) {
+		return UnknownElement{}, wrapErrorf(
+			ErrIndefiniteUnknownElement,
+			"unmarshalling unknown element 0x%x", decodeVIntValue(idBytes),
+		)
+	}
+	// Reject elements that extend past the enclosing Master boundary.
+	if parentSize != SizeUnknown && pos+headerSize+size > pos0+uint64(parentSize) {
+		return UnknownElement{}, wrapErrorf(
+			ErrInvalidElementSize,
+			"unknown element 0x%x size %d exceeds parent boundary",
+			decodeVIntValue(idBytes), size,
+		)
+	}
+
+	// Read exactly the declared payload; truncation is an explicit error
+	// rather than a best-effort scan.
+	payload, err := vd.readBinary(r, size)
+	if err != nil {
+		return UnknownElement{}, wrapErrorf(err, "reading unknown element 0x%x payload", decodeVIntValue(idBytes))
+	}
+	ue.Payload = payload.([]byte)
+	return ue, nil
 }
 
 // UnmarshalOption configures a UnmarshalOptions struct.
