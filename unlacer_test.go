@@ -217,3 +217,16 @@ func TestUnlacer(t *testing.T) {
 		})
 	}
 }
+
+func TestUnlacerTruncatedFrame(t *testing.T) {
+	// A non-laced frame whose declared size exceeds the available bytes must
+	// be reported as unexpected EOF. Returning io.EOF here would make callers
+	// treat the truncated frame as a clean end of the block.
+	ul, err := NewNoUnlacer(bytes.NewReader([]byte{0xAA, 0xBB}), 4)
+	if err != nil {
+		t.Fatalf("Unexpected error: '%v'", err)
+	}
+	if _, err := ul.Read(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Expected io.ErrUnexpectedEOF, got: '%v'", err)
+	}
+}

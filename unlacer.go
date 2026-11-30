@@ -42,6 +42,12 @@ func (u *unlacer) Read() ([]byte, error) {
 
 	b := make([]byte, n)
 	_, err := io.ReadFull(u.r, b)
+	if err == io.EOF {
+		// io.EOF with no byte read means the declared frame is truncated.
+		// Report it as unexpected EOF instead of the clean end-of-frames EOF
+		// returned above, otherwise the last frame would be silently dropped.
+		return nil, io.ErrUnexpectedEOF
+	}
 	return b, err
 }
 

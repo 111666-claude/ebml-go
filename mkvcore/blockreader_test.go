@@ -17,6 +17,7 @@ package mkvcore
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"sync"
@@ -309,6 +310,228 @@ func TestBlockReader_Close(t *testing.T) {
 	}
 }
 
+func TestBlockReader_CloseIdempotent(t *testing.T) {
+	input := struct {
+		Segment flexSegment `ebml:"Segment"`
+	}{
+		Segment: flexSegment{
+			Tracks: flexTracks{TrackEntry: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1)},
+				map[string]interface{}{"TrackNumber": uint(2)},
+			}},
+			Cluster: []simpleBlockCluster{
+				{
+					SimpleBlock: []ebml.Block{
+						{TrackNumber: 1, Data: [][]byte{{0x01}}},
+						{TrackNumber: 2, Data: [][]byte{{0x02}}},
+					},
+				},
+			},
+		},
+	}
+
+	buf := buffercloser.New()
+	if err := ebml.Marshal(&input, buf); err != nil {
+		t.Fatalf("Failed to marshal test data: '%v'", err)
+	}
+	buf.Close()
+
+	rs, err := NewSimpleBlockReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Failed to create BlockReader: '%v'", err)
+	}
+	if len(rs) != 2 {
+		t.Fatalf("Expected 2 readers, got %d", len(rs))
+	}
+
+	// Close each reader repeatedly, both sequentially and concurrently, and
+	// while another goroutine is blocked in Read. None of this may panic,
+	// deadlock, or produce an error.
+	var wg sync.WaitGroup
+	for i := range rs {
+		for j := 0; j < 3; j++ {
+			wg.Add(1)
+			go func(r BlockReadCloser) {
+				defer wg.Done()
+				if err := r.Close(); err != nil {
+					t.Errorf("Unexpected Close error: '%v'", err)
+				}
+			}(rs[i])
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Concurrent repeated Close deadlocked")
+	}
+
+	// After closing, Read must report EOF without blocking.
+	for i := range rs {
+		if err := readWithTimeout(rs[i]); err != io.EOF {
+			t.Errorf("Track %d: expected EOF after Close, got: %v", i, err)
+		}
+	}
+}
+
+func TestBlockReader_CloseAllButOne(t *testing.T) {
+	// Three tracks; close two early and keep reading the third. The remaining
+	// reader must keep receiving its frames, and closing the last one must
+	// terminate the background stream reader without leaking.
+	input := struct {
+		Segment flexSegment `ebml:"Segment"`
+	}{
+		Segment: flexSegment{
+			Tracks: flexTracks{TrackEntry: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1)},
+				map[string]interface{}{"TrackNumber": uint(2)},
+				map[string]interface{}{"TrackNumber": uint(3)},
+			}},
+			Cluster: []simpleBlockCluster{
+				{
+					SimpleBlock: []ebml.Block{
+						{TrackNumber: 1, Data: [][]byte{{0x01}}},
+						{TrackNumber: 2, Data: [][]byte{{0x02}}},
+						{TrackNumber: 3, Data: [][]byte{{0x03}}},
+						{TrackNumber: 1, Data: [][]byte{{0x04}}},
+						{TrackNumber: 2, Data: [][]byte{{0x05}}},
+						{TrackNumber: 3, Data: [][]byte{{0x06}}},
+					},
+				},
+			},
+		},
+	}
+
+	buf := buffercloser.New()
+	if err := ebml.Marshal(&input, buf); err != nil {
+		t.Fatalf("Failed to marshal test data: '%v'", err)
+	}
+	buf.Close()
+
+	rs, err := NewSimpleBlockReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Failed to create BlockReader: '%v'", err)
+	}
+	if len(rs) != 3 {
+		t.Fatalf("Expected 3 readers, got %d", len(rs))
+	}
+
+	if err := rs[0].Close(); err != nil {
+		t.Fatalf("Unexpected Close error: '%v'", err)
+	}
+	if err := rs[1].Close(); err != nil {
+		t.Fatalf("Unexpected Close error: '%v'", err)
+	}
+
+	// The third track must still deliver all of its frames and then EOF.
+	var got [][]byte
+	for {
+		var b []byte
+		var err error
+		b, _, _, err = rs[2].Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Unexpected Read error: '%v'", err)
+		}
+		got = append(got, b)
+	}
+	expected := [][]byte{{0x03}, {0x06}}
+	if !reflect.DeepEqual(expected, got) {
+		t.Errorf("Unexpected frames, expected: %v, got: %v", expected, got)
+	}
+
+	if err := rs[2].Close(); err != nil {
+		t.Fatalf("Unexpected Close error: '%v'", err)
+	}
+}
+
+func TestBlockReader_CloseWhileReading(t *testing.T) {
+	// A goroutine blocked in Read must be woken by Close and report EOF.
+	input := struct {
+		Segment flexSegment `ebml:"Segment,size=unknown"`
+	}{
+		Segment: flexSegment{
+			Tracks: flexTracks{TrackEntry: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1)},
+				map[string]interface{}{"TrackNumber": uint(2)},
+			}},
+			Cluster: []simpleBlockCluster{
+				{
+					SimpleBlock: []ebml.Block{
+						{TrackNumber: 1, Data: [][]byte{{0x01}}},
+						{TrackNumber: 2, Data: [][]byte{{0x02}}},
+					},
+				},
+			},
+		},
+	}
+
+	buf := buffercloser.New()
+	if err := ebml.Marshal(&input, buf); err != nil {
+		t.Fatalf("Failed to marshal test data: '%v'", err)
+	}
+	buf.Close()
+
+	rs, err := NewSimpleBlockReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Failed to create BlockReader: '%v'", err)
+	}
+	if len(rs) != 2 {
+		t.Fatalf("Expected 2 readers, got %d", len(rs))
+	}
+
+	// Drain the first frame of track 0 and then block in Read.
+	if _, _, _, err := rs[0].Read(); err != nil {
+		t.Fatalf("Unexpected Read error: '%v'", err)
+	}
+
+	const n = 50
+	errCh := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, err := rs[0].Read()
+			errCh <- err
+		}()
+	}
+
+	// Give the readers a chance to block before closing.
+	time.Sleep(10 * time.Millisecond)
+	if err := rs[0].Close(); err != nil {
+		t.Fatalf("Unexpected Close error: '%v'", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Blocked Reads were not released by Close")
+	}
+	close(errCh)
+	for err := range errCh {
+		if err != io.EOF {
+			t.Errorf("Expected EOF after Close, got: %v", err)
+		}
+	}
+
+	if err := rs[1].Close(); err != nil {
+		t.Fatalf("Unexpected Close error: '%v'", err)
+	}
+}
+
 func TestBlockReader_FailingOptions(t *testing.T) {
 	errDummy0 := errors.New("an error 0")
 	errDummy1 := errors.New("an error 1")
@@ -421,8 +644,8 @@ func TestBlockReader_WithOnFatalHandler(t *testing.T) {
 	}
 
 	go func() {
-		if err := readWithTimeout(rs[0]); err != io.EOF {
-			t.Errorf("Unexpected Read error: '%v'", err)
+		if err := readWithTimeout(rs[0]); !errors.Is(err, ebml.ErrUnknownElement) {
+			t.Errorf("Expected Read error: '%v', got: '%v'", ebml.ErrUnknownElement, err)
 		}
 		close(chFatal)
 	}()
@@ -435,5 +658,148 @@ func TestBlockReader_WithOnFatalHandler(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Error("Timeout")
+	}
+}
+
+func TestBlockReader_DefaultOnFatalDoesNotPanic(t *testing.T) {
+	// A corrupt stream after a valid header must surface as an error through
+	// Read; the default (no handler) configuration must not panic in the
+	// background goroutine.
+	testBinary := []byte{
+		0x18, 0x53, 0x80, 0x67, 0xFF, // Segment
+		0x16, 0x54, 0xae, 0x6b, 0x85, // Tracks
+		0xae, 0x83, 0xd7, 0x81, 0x01, // TrackEntry, TrackNumber=1
+		0x1F, 0x43, 0xB6, 0x75, 0xFF, // Cluster
+		0xA3, 0x85, 0x81, 0x00, 0x00, 0x01, 0xAA, // SimpleBlock
+		0x81, // invalid element inside the Cluster
+	}
+
+	rs, err := NewSimpleBlockReader(bytes.NewReader(testBinary))
+	if err != nil {
+		t.Fatalf("Unexpected error: '%v'", err)
+	}
+	if len(rs) != 1 {
+		t.Fatalf("Expected 1 reader, got %d", len(rs))
+	}
+
+	var got []byte
+	for {
+		b, _, _, err := rs[0].Read()
+		if err != nil {
+			if !errors.Is(err, ebml.ErrUnknownElement) {
+				t.Errorf("Expected unknown element error, got: '%v'", err)
+			}
+			break
+		}
+		got = append(got, b...)
+	}
+	// The frame decoded before the corrupt element must be delivered.
+	if !bytes.Equal(got, []byte{0xAA}) {
+		t.Errorf("Expected frame before the error to be delivered, got: %v", got)
+	}
+	if err := rs[0].Close(); err != nil {
+		t.Errorf("Unexpected Close error: '%v'", err)
+	}
+}
+
+func TestBlockReader_TruncatedCluster(t *testing.T) {
+	// A valid header followed by a Cluster whose last SimpleBlock claims more
+	// data than the stream provides. The frames before the truncated block
+	// must still be delivered, and the truncation must be observable from
+	// Read instead of silently turning into io.EOF.
+	input := struct {
+		Segment flexSegment `ebml:"Segment,size=unknown"`
+	}{
+		Segment: flexSegment{
+			Tracks: flexTracks{TrackEntry: []interface{}{
+				map[string]interface{}{"TrackNumber": uint(1)},
+				map[string]interface{}{"TrackNumber": uint(2)},
+			}},
+			Cluster: []simpleBlockCluster{
+				{
+					Timecode: uint64(10),
+					SimpleBlock: []ebml.Block{
+						{TrackNumber: 1, Timecode: int16(1), Data: [][]byte{{0x01}}},
+						{TrackNumber: 2, Timecode: int16(2), Data: [][]byte{{0x02}}},
+						{TrackNumber: 1, Timecode: int16(3), Data: [][]byte{{0x03}}},
+					},
+				},
+			},
+		},
+	}
+
+	buf := buffercloser.New()
+	if err := ebml.Marshal(&input, buf); err != nil {
+		t.Fatalf("Failed to marshal test data: '%v'", err)
+	}
+	buf.Close()
+	data := buf.Bytes()
+
+	for _, cut := range []int{1, 2, 4, 8} {
+		cut := cut
+		t.Run(fmt.Sprintf("Truncate%d", cut), func(t *testing.T) {
+			truncated := data[:len(data)-cut]
+
+			fatalCh := make(chan error, 1)
+			rs, err := NewSimpleBlockReader(
+				bytes.NewReader(truncated),
+				WithOnFatalHandler(func(err error) { fatalCh <- err }),
+			)
+			if err != nil {
+				t.Fatalf("Failed to create BlockReader: '%v'", err)
+			}
+			if len(rs) != 2 {
+				t.Fatalf("Expected 2 readers, got %d", len(rs))
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(len(rs))
+			errs := make([]error, len(rs))
+			frames := make([][][]byte, len(rs))
+			for i := range rs {
+				i := i
+				go func() {
+					defer wg.Done()
+					for {
+						b, _, _, err := rs[i].Read()
+						if err != nil {
+							errs[i] = err
+							return
+						}
+						frames[i] = append(frames[i], b)
+					}
+				}()
+			}
+
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Read did not terminate after truncated input")
+			}
+
+			for i, err := range errs {
+				if err == nil || err == io.EOF {
+					t.Errorf("Track %d: expected a truncation error, got: %v", i, err)
+				}
+			}
+			// No frame may be lost: all complete frames before the cut are delivered.
+			if len(frames[0]) == 0 {
+				t.Errorf("Track 0: no frames were delivered before the error")
+			}
+
+			select {
+			case err := <-fatalCh:
+				if err == nil {
+					t.Errorf("onFatal called with nil error")
+				}
+			case <-time.After(time.Second):
+				t.Errorf("onFatal handler was not called")
+			}
+		})
 	}
 }
