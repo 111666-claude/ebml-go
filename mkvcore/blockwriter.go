@@ -84,6 +84,8 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 		seekHead:           false,
 		minClusterDuration: 0,
 		maxClusterDuration: 0x7FFF,
+		frameDuration:      0,
+		maxLacedFrames:     0,
 	}
 	for _, o := range opts {
 		if err := o.ApplyToBlockWriterOptions(options); err != nil {
@@ -213,6 +215,92 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 		runningPos := posAfterHeader
 		var cuePoints []cuePoint
 
+		// Pending EBML-laced group. Frames are accumulated here while they
+		// belong to the same track and stay timestamp-contiguous, and flushed
+		// as a single laced Block as soon as the grouping condition breaks.
+		lacingEnabled := options.frameDuration > 0
+		var pending []*frame
+
+		// writeBlock marshals one Block fully into memory before touching the
+		// output writer, so a marshalling error can never leave a partially
+		// written Block visible in the output.
+		writeBlock := func(fs []*frame, tc int16, lacing ebml.LacingMode) bool {
+			data := make([][]byte, len(fs))
+			for i, f := range fs {
+				data[i] = f.b
+			}
+			b := struct {
+				Block ebml.Block `ebml:"SimpleBlock"`
+			}{
+				ebml.Block{
+					TrackNumber: fs[0].trackNumber,
+					Timecode:    tc,
+					Keyframe:    fs[0].keyframe,
+					Lacing:      lacing,
+					Data:        data,
+				},
+			}
+			var buf bytes.Buffer
+			if err := ebml.Marshal(&b, &buf, options.marshalOpts...); err != nil {
+				if options.onFatal != nil {
+					options.onFatal(err)
+				}
+				return false
+			}
+			if _, err := w.Write(buf.Bytes()); err != nil {
+				if options.onFatal != nil {
+					options.onFatal(err)
+				}
+				return false
+			}
+			return true
+		}
+
+		// flushGroup writes the accumulated group. A single frame is always
+		// written as a non-laced Block so the output stays identical to the
+		// non-lacing path; groups of equally sized frames use Fixed lacing and
+		// all other groups use EBML lacing. The Block timecode is the
+		// cluster-relative timestamp of the group's first frame.
+		flushGroup := func() bool {
+			if len(pending) == 0 {
+				return true
+			}
+			fs := pending
+			pending = nil
+
+			if len(fs) == 1 {
+				return writeBlock(fs, int16(fs[0].timestamp-tc1), ebml.LacingNo)
+			}
+
+			lacing := ebml.LacingEBML
+			uniform := true
+			for i := 1; i < len(fs); i++ {
+				if len(fs[i].b) != len(fs[0].b) {
+					uniform = false
+					break
+				}
+			}
+			if uniform {
+				lacing = ebml.LacingFixed
+			} else {
+				// EBML lacing cannot represent zero-sized frames in a way that
+				// survives UnmarshalBlock (the unlacer rejects size 0). Fall
+				// back to independent non-laced Blocks so the output always
+				// stays readable.
+				for _, f := range fs {
+					if len(f.b) == 0 {
+						for _, g := range fs {
+							if !writeBlock([]*frame{g}, int16(g.timestamp-tc1), ebml.LacingNo) {
+								return false
+							}
+						}
+						return true
+					}
+				}
+			}
+			return writeBlock(fs, int16(fs[0].timestamp-tc1), lacing)
+		}
+
 		defer func() {
 			// Finalize WebM
 			if tc0 == invalidTimestamp {
@@ -263,6 +351,9 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 		for {
 			select {
 			case <-closed:
+				if !flushGroup() {
+					return
+				}
 				break L_WRITE
 			case f := <-ch:
 				if tc0 == invalidTimestamp {
@@ -270,10 +361,26 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 				}
 				lastTc = f.timestamp
 				tc := f.timestamp - tc1
+
+				// A frame of another track cannot join the pending group.
+				// Flush it first to keep the inter-track Block order.
+				if lacingEnabled && len(pending) > 0 &&
+					pending[0].trackNumber != f.trackNumber {
+					if !flushGroup() {
+						return
+					}
+				}
+
 				if tc1 == invalidTimestamp ||
 					tc >= options.maxClusterDuration ||
 					(f.trackNumber == options.mainTrackNumber && tc >= options.minClusterDuration && f.keyframe) {
-					// Create new Cluster
+					// Create new Cluster. Any pending group belongs to the
+					// previous cluster and must be flushed first.
+					if lacingEnabled && len(pending) > 0 {
+						if !flushGroup() {
+							return
+						}
+					}
 					tc1 = f.timestamp
 					tc = 0
 
@@ -313,22 +420,31 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 					continue
 				}
 
-				b := struct {
-					Block ebml.Block `ebml:"SimpleBlock"`
-				}{
-					ebml.Block{
-						TrackNumber: f.trackNumber,
-						Timecode:    int16(tc),
-						Keyframe:    f.keyframe,
-						Data:        [][]byte{f.b},
-					},
-				}
-				// Write SimpleBlock to the file
-				if err := ebml.Marshal(&b, w, options.marshalOpts...); err != nil {
-					if options.onFatal != nil {
-						options.onFatal(err)
+				if !lacingEnabled {
+					// Write SimpleBlock to the file
+					if !writeBlock([]*frame{f}, int16(tc), ebml.LacingNo) {
+						return
 					}
-					return
+					continue
+				}
+
+				// Decide whether the frame extends the pending group: same
+				// track and a timestamp exactly one frame duration after the
+				// last grouped frame.
+				if len(pending) > 0 {
+					prev := pending[len(pending)-1]
+					if prev.trackNumber != f.trackNumber ||
+						f.timestamp != prev.timestamp+options.frameDuration {
+						if !flushGroup() {
+							return
+						}
+					}
+				}
+				pending = append(pending, f)
+				if len(pending) >= options.maxLacedFrames {
+					if !flushGroup() {
+						return
+					}
 				}
 			}
 		}

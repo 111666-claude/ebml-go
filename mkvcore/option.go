@@ -16,6 +16,7 @@ package mkvcore
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/at-wat/ebml-go"
 )
@@ -34,6 +35,14 @@ var ErrCuesReservedTooSmall = errors.New("WithCues reservedSize must be at least
 
 // ErrDurationInClusterOutOfRange means that a duration is not in the valid range. Duration in a cluster must be between 0 and 0x7FFF.
 var ErrDurationInClusterOutOfRange = errors.New("duration in cluster out of range")
+
+// ErrInvalidLacingOption means that a lacing option parameter is invalid.
+var ErrInvalidLacingOption = errors.New("invalid lacing option")
+
+// maxLacedFrames is the EBML lacing limit. The frame count stored in a Block
+// is encoded in one byte as (nFrames - 1), and the lacers reject counts above
+// 0xFF, so at most 255 frames can be laced together.
+const maxLacedFrames = 0xFF
 
 // durationSettable is implemented by segment info types that support
 // having their Duration field set automatically (e.g. webm.Info).
@@ -106,6 +115,8 @@ type BlockWriterOptions struct {
 	cuesReservedSize   int
 	minClusterDuration int64
 	maxClusterDuration int64
+	frameDuration      int64
+	maxLacedFrames     int
 }
 
 // WithEBMLHeader sets EBML header.
@@ -202,6 +213,38 @@ func WithMinMaxClusterDuration(mainTrackNumber uint64, minDuration, maxDuration 
 		o.mainTrackNumber = mainTrackNumber
 		o.minClusterDuration = minDuration
 		o.maxClusterDuration = maxDuration
+		return nil
+	}
+}
+
+// WithEBMLLacing enables grouping consecutive frames of a single track into
+// one Block using EBML lacing (Fixed lacing is used when all frames of a
+// group have the same size). The feature is opt-in; without this option every
+// frame is written as an independent, non-laced Block exactly as before.
+//
+// Frames are grouped only when they belong to the same track and their
+// timestamps are contiguous. frameDuration is the fixed timestamp interval
+// between consecutive frames of a track; a frame whose timestamp does not
+// follow the previous one by exactly frameDuration flushes the pending group
+// before the frame starts a new group. frameDuration must be larger than 0.
+//
+// A group never holds more than maxFrames frames. maxFrames must be between 2
+// and 255 (the one-byte lacing count encodes nFrames-1, so at most 255 frames
+// fit in one Block). Interleaved frames of other tracks, cluster boundaries
+// and writer close also flush the pending group, so the inter-track Block
+// ordering is preserved.
+func WithEBMLLacing(frameDuration int64, maxFrames int) BlockWriterOptionFn {
+	return func(o *BlockWriterOptions) error {
+		if frameDuration <= 0 {
+			return fmt.Errorf("%w: frame duration must be larger than 0, got %d",
+				ErrInvalidLacingOption, frameDuration)
+		}
+		if maxFrames < 2 || maxFrames > maxLacedFrames {
+			return fmt.Errorf("%w: max frames per laced block must be between 2 and %d, got %d",
+				ErrInvalidLacingOption, maxLacedFrames, maxFrames)
+		}
+		o.frameDuration = frameDuration
+		o.maxLacedFrames = maxFrames
 		return nil
 	}
 }
