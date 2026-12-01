@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"sync"
@@ -27,6 +28,23 @@ import (
 
 // ErrIgnoreOldFrame means that a frame has too old timestamp and ignored.
 var ErrIgnoreOldFrame = errors.New("too old frame")
+
+// cuesError chains a Cues finalization error with the underlying I/O error
+// while remaining compatible with Go versions older than 1.13 (no %w verb).
+type cuesError struct {
+	msg string
+	err error
+}
+
+func (e *cuesError) Error() string {
+	return e.msg + ": " + e.err.Error()
+}
+
+// Unwrap returns the underlying error. Used by errs.Is on all supported Go
+// versions.
+func (e *cuesError) Unwrap() error {
+	return e.err
+}
 
 type blockWriter struct {
 	trackNumber uint64
@@ -93,6 +111,9 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 
 	// Validate Cues requirements
 	var seeker io.WriteSeeker
+	if options.cuesFullIndex && options.cuesReservedSize == 0 {
+		return nil, ErrCuesFullIndexRequiresCues
+	}
 	if options.cuesReservedSize > 0 {
 		if !options.seekHead {
 			return nil, ErrCuesRequiresSeekHead
@@ -126,10 +147,15 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 	}
 
 	var durationElementPos uint64
+	var cuesSeekPositionPos uint64
 	var segmentDataStart uint64
 	if options.seekHead {
 		var err error
-		segmentDataStart, durationElementPos, err = setSeekHead(&header, options.cuesReservedSize > 0, options.marshalOpts...)
+		// The positions returned by setSeekHead are absolute file offsets:
+		// it marshals the full header (including the Segment element wrapper)
+		// and the marshal hook reports positions from the start of the output.
+		segmentDataStart, durationElementPos, cuesSeekPositionPos, err =
+			setSeekHead(&header, options.cuesReservedSize > 0, options.marshalOpts...)
 		if err != nil {
 			return nil, err
 		}
@@ -205,6 +231,18 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 		// Cues tracking state
 		runningPos := posAfterHeader
 		var cuePoints []cuePoint
+		// currentCue is the CuePoint owned by the Cluster currently being
+		// written. Keyframes of additional tracks landing in the same Cluster
+		// extend it instead of creating duplicate CuePoints at the same time.
+		var currentCue *cuePoint
+		cueTrackSeen := func(cp *cuePoint, track uint64) bool {
+			for _, p := range cp.CueTrackPositions {
+				if p.CueTrack == track {
+					return true
+				}
+			}
+			return false
+		}
 
 		defer func() {
 			// Finalize WebM
@@ -226,12 +264,15 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 				}
 			}
 
-			// Write Cues to the reserved space
+			// Finalize Cues: into the reserved space when they fit, otherwise
+			// downsampled (default) or relocated at the end of the Segment
+			// (WithCuesFullIndex).
 			if options.cuesReservedSize > 0 && len(cuePoints) > 0 {
-				writeCuesToReserved(
+				finalizeCues(
 					seeker, cuePoints, options.marshalOpts,
 					cuesReservedStart, options.cuesReservedSize,
-					options.onFatal,
+					segmentDataStart, cuesSeekPositionPos,
+					options.cuesFullIndex, options.onFatal,
 				)
 			}
 
@@ -288,6 +329,7 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 								CueClusterPosition: runningPos - segmentDataStart,
 							}},
 						})
+						currentCue = &cuePoints[len(cuePoints)-1]
 					}
 
 					cluster := struct {
@@ -305,6 +347,20 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 						}
 						return
 					}
+				}
+				// A keyframe of another track starting the same Cluster gets
+				// its own CueTrackPosition in the current CuePoint, so several
+				// tracks can seek to the same timestamp without duplicating
+				// CuePoints. Non-keyframes cannot be used as seek targets.
+				if options.cuesReservedSize > 0 && currentCue != nil &&
+					f.keyframe && !cueTrackSeen(currentCue, f.trackNumber) {
+					currentCue.CueTrackPositions = append(
+						currentCue.CueTrackPositions,
+						cueTrackPosition{
+							CueTrack:           f.trackNumber,
+							CueClusterPosition: runningPos - segmentDataStart,
+						},
+					)
 				}
 				if tc <= -0x7FFF {
 					// Ignore too old frame
@@ -356,80 +412,198 @@ func writeVoidElement(w io.Writer, totalSize int) error {
 	return err
 }
 
-// writeCuesToReserved marshals Cues and writes them into the reserved Void space.
-func writeCuesToReserved(
+// marshalCues encodes a Cues element containing cuePoints.
+func marshalCues(cuePoints []cuePoint, marshalOpts []ebml.MarshalOption) ([]byte, error) {
+	cuesData := struct {
+		Cues cues `ebml:"Cues"`
+	}{
+		Cues: cues{CuePoint: cuePoints},
+	}
+	var buf bytes.Buffer
+	if err := ebml.Marshal(&cuesData, &buf, marshalOpts...); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// downsampleCuePoints keeps every second CuePoint (including the first one),
+// preserving the start of the indexed range.
+func downsampleCuePoints(cuePoints []cuePoint) []cuePoint {
+	ds := make([]cuePoint, 0, (len(cuePoints)+1)/2)
+	for i := 0; i < len(cuePoints); i += 2 {
+		ds = append(ds, cuePoints[i])
+	}
+	return ds
+}
+
+// finalizeCues writes the Cues index once all Clusters are on disk.
+//
+// The full set of CuePoints is written into the reserved Void area whenever it
+// fits, leaving the original on-disk layout untouched. If it does not fit:
+//   - fullIndex=false (default): CuePoints are progressively downsampled until
+//     they fit. If not even a single CuePoint fits, the reserved Void area is
+//     left as-is rather than emitting a corrupt index.
+//   - fullIndex=true: the complete Cues element is appended at the end of the
+//     Segment and the SeekHead entry for Cues is repointed to it. The reserved
+//     area remains a valid Void element.
+//
+// Any failure is reported through onFatal; on failure the file never contains
+// an index pointing at the old reserved Void that is not actually a Cues
+// element there.
+func finalizeCues(
 	seeker io.WriteSeeker,
 	cuePoints []cuePoint,
 	marshalOpts []ebml.MarshalOption,
 	reservedStart uint64, reservedSize int,
+	segmentDataStart, cuesSeekPositionPos uint64,
+	fullIndex bool,
 	onFatal func(error),
 ) {
-	var buf bytes.Buffer
-	var cuesBytes []byte
-	var remaining int
-
-	for {
-		cuesData := struct {
-			Cues cues `ebml:"Cues"`
-		}{
-			Cues: cues{CuePoint: cuePoints},
+	cuesBytes, err := marshalCues(cuePoints, marshalOpts)
+	if err != nil {
+		if onFatal != nil {
+			onFatal(err)
 		}
-		buf.Reset()
-		if err := ebml.Marshal(&cuesData, &buf, marshalOpts...); err != nil {
+		return
+	}
+
+	// Fast path: the complete index fits the reserved space.
+	if fit, err := writeCuesIfFits(seeker, cuesBytes, reservedStart, reservedSize); err != nil {
+		if onFatal != nil {
+			onFatal(err)
+		}
+		return
+	} else if fit {
+		return
+	}
+
+	if fullIndex {
+		if err := relocateCues(seeker, cuesBytes, segmentDataStart, cuesSeekPositionPos); err != nil {
+			if onFatal != nil {
+				onFatal(err)
+			}
+		}
+		return
+	}
+
+	// Default behavior: downsample until the index fits the reserved space.
+	ds := cuePoints
+	for len(ds) > 1 {
+		ds = downsampleCuePoints(ds)
+		dsBytes, err := marshalCues(ds, marshalOpts)
+		if err != nil {
 			if onFatal != nil {
 				onFatal(err)
 			}
 			return
 		}
-
-		cuesBytes = buf.Bytes()
-		remaining = reservedSize - len(cuesBytes)
-		if remaining == 0 || remaining >= 9 {
-			break
+		fit, err := writeCuesIfFits(seeker, dsBytes, reservedStart, reservedSize)
+		if err != nil {
+			if onFatal != nil {
+				onFatal(err)
+			}
+			return
 		}
-
-		if len(cuePoints) == 1 {
-			// The space is too small and no cue can be written.
-			cuesBytes = nil
-			break
+		if fit {
+			return
 		}
+	}
 
-		// Cues don't fit, or leftover space is too small for a Void element
-		// (need 9 bytes minimum: 1-byte ID + 8-byte VINT).
-		// Downsample the cues to fit the space and retry.
-		cuePoints2 := make([]cuePoint, 0, len(cuePoints)/2)
-		for i := 0; i < len(cuePoints); i += 2 {
-			cuePoints2 = append(cuePoints2, cuePoints[i])
+	// Not even one CuePoint fits: keep the reserved Void untouched so the
+	// SeekHead keeps pointing at a parseable element instead of a broken Cues.
+	if _, err := seeker.Seek(0, io.SeekEnd); err != nil && onFatal != nil {
+		onFatal(err)
+	}
+}
+
+// writeCuesIfFits writes cuesBytes into the reserved area when the whole Cues
+// element fits, padding the remainder with a Void element. It returns
+// fit=false without writing anything when the Cues element is too large or
+// when the remaining space would be smaller than the minimum Void element.
+func writeCuesIfFits(
+	seeker io.WriteSeeker,
+	cuesBytes []byte,
+	reservedStart uint64, reservedSize int,
+) (bool, error) {
+	remaining := reservedSize - len(cuesBytes)
+	if remaining < 0 || (remaining > 0 && remaining < 9) {
+		// Make sure the file cursor stays at the end regardless of the caller.
+		if _, err := seeker.Seek(0, io.SeekEnd); err != nil {
+			return false, err
 		}
-		cuePoints = cuePoints2
+		return false, nil
 	}
 
 	if _, err := seeker.Seek(int64(reservedStart), io.SeekStart); err != nil {
-		if onFatal != nil {
-			onFatal(err)
-		}
-		return
+		return false, err
 	}
 	if _, err := seeker.Write(cuesBytes); err != nil {
-		if onFatal != nil {
-			onFatal(err)
-		}
-		return
+		return false, err
 	}
-
 	if remaining > 0 {
 		if err := writeVoidElement(seeker, remaining); err != nil {
-			if onFatal != nil {
-				onFatal(err)
-			}
-			return
+			return false, err
+		}
+	}
+	if _, err := seeker.Seek(0, io.SeekEnd); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// relocateCues appends the full Cues element at the current end of the Segment
+// and rewrites the SeekHead Cues SeekPosition (an 8-byte VINT) to point at it.
+// The previously reserved Void area is not modified, and no Cluster is moved.
+// The SeekHead is only rewritten after the new Cues element is fully written,
+// so a failed write can never leave the SeekHead pointing at partial data.
+func relocateCues(
+	seeker io.WriteSeeker,
+	cuesBytes []byte,
+	segmentDataStart, cuesSeekPositionPos uint64,
+) error {
+	endPos, err := seeker.Seek(0, io.SeekEnd)
+	if err != nil {
+		return &cuesError{ErrCuesRelocateFailed.Error() + ": seek end", err}
+	}
+	n, err := seeker.Write(cuesBytes)
+	if err != nil {
+		return &cuesError{ErrCuesRelocateFailed.Error() + ": write cues", err}
+	}
+	if n != len(cuesBytes) {
+		return &cuesError{
+			ErrCuesRelocateFailed.Error(),
+			fmt.Errorf("short write (%d/%d)", n, len(cuesBytes)),
 		}
 	}
 
-	// Seek back to end of file
-	if _, err := seeker.Seek(0, io.SeekEnd); err != nil {
-		if onFatal != nil {
-			onFatal(err)
-		}
+	// SeekPosition is relative to the start of the Segment data.
+	// The on-disk SeekPosition element keeps its 0x88 size VINT (eight content
+	// bytes), so the position is written as a plain eight-byte big-endian
+	// unsigned integer. This preserves the parent Seek element's fixed content
+	// size and is exactly how an eight-byte size-tagged uint is decoded.
+	relPos := uint64(endPos) - segmentDataStart
+	content := [8]byte{
+		byte(relPos >> 56),
+		byte(relPos >> 48),
+		byte(relPos >> 40),
+		byte(relPos >> 32),
+		byte(relPos >> 24),
+		byte(relPos >> 16),
+		byte(relPos >> 8),
+		byte(relPos),
 	}
+
+	// cuesSeekPositionPos points at the content bytes, right after the element
+	// ID and its 0x88 size VINT. Only the eight content bytes are rewritten;
+	// the Seek element length therefore stays unchanged.
+	if _, err := seeker.Seek(int64(cuesSeekPositionPos), io.SeekStart); err != nil {
+		return &cuesError{ErrCuesRelocateFailed.Error() + ": seek seekhead", err}
+	}
+	if _, err := seeker.Write(content[:]); err != nil {
+		return &cuesError{ErrCuesRelocateFailed.Error() + ": rewrite seekhead", err}
+	}
+	if _, err := seeker.Seek(0, io.SeekEnd); err != nil {
+		return &cuesError{ErrCuesRelocateFailed.Error() + ": seek end", err}
+	}
+	return nil
 }

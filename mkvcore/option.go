@@ -32,6 +32,18 @@ var ErrCuesRequiresSeeker = errors.New("WithCues requires an io.WriteSeeker")
 // ErrCuesReservedTooSmall means WithCues was called with a reservedSize smaller than 9 bytes.
 var ErrCuesReservedTooSmall = errors.New("WithCues reservedSize must be at least 9")
 
+// ErrCuesFullIndexRequiresCues means WithCuesFullIndex was used without WithCues.
+var ErrCuesFullIndexRequiresCues = errors.New("WithCuesFullIndex requires WithCues")
+
+// ErrCuesRelocateFailed means the full Cues index could not be relocated at the
+// end of the Segment. The reserved Void area is left untouched in that case, so
+// the file stays parseable; the error is also reported through the fatal handler.
+var ErrCuesRelocateFailed = errors.New("failed to relocate full Cues index")
+
+// ErrCuesSeekEntryNotFound means the SeekHead entry for Cues could not be
+// located while preparing the in-place SeekPosition rewrite.
+var ErrCuesSeekEntryNotFound = errors.New("SeekHead entry for Cues not found")
+
 // ErrDurationInClusterOutOfRange means that a duration is not in the valid range. Duration in a cluster must be between 0 and 0x7FFF.
 var ErrDurationInClusterOutOfRange = errors.New("duration in cluster out of range")
 
@@ -104,6 +116,7 @@ type BlockWriterOptions struct {
 	interceptor        BlockInterceptor
 	mainTrackNumber    uint64
 	cuesReservedSize   int
+	cuesFullIndex      bool
 	minClusterDuration int64
 	maxClusterDuration int64
 }
@@ -153,13 +166,35 @@ func WithBlockInterceptor(interceptor BlockInterceptor) BlockWriterOptionFn {
 // pre-allocated and likely inefficient index space.
 // reservedSize is the number of bytes (>=9) to reserve at the front of the file for Cues.
 // Requires WithSeekHead(true) and an io.WriteSeeker, not just io.WriteCloser.
-// If the index space is underallocated, Cues data is downsampled to fit the space.
+// If the index space is underallocated, Cues data is downsampled to fit the space unless
+// WithCuesFullIndex(true) is set, in which case the complete index is appended at the end
+// of the Segment and the SeekHead is repointed to it.
 func WithCues(reservedSize int) BlockWriterOptionFn {
 	return func(o *BlockWriterOptions) error {
 		if reservedSize < 9 {
 			return ErrCuesReservedTooSmall
 		}
 		o.cuesReservedSize = reservedSize
+		return nil
+	}
+}
+
+// WithCuesFullIndex keeps every CuePoint even when the space reserved by WithCues
+// is too small for the complete Cues element.
+//
+// When the marshaled Cues fit into the reserved area, the on-disk layout is
+// unchanged. Otherwise the full Cues element is appended at the current end of
+// the Segment, the remaining reserved area stays a valid Void element, and the
+// SeekHead entry for Cues is rewritten to point at the appended element.
+// Already written media data (Clusters) is never modified or moved.
+//
+// Requires WithCues (and therefore WithSeekHead(true) and an io.WriteSeeker).
+func WithCuesFullIndex(enable bool) BlockWriterOptionFn {
+	return func(o *BlockWriterOptions) error {
+		if enable && o.cuesReservedSize == 0 {
+			return ErrCuesFullIndexRequiresCues
+		}
+		o.cuesFullIndex = enable
 		return nil
 	}
 }

@@ -20,7 +20,7 @@ import (
 	"github.com/at-wat/ebml-go"
 )
 
-func setSeekHead(header *flexHeader, withCues bool, opts ...ebml.MarshalOption) (segmentDataStart, durationElementPos uint64, err error) {
+func setSeekHead(header *flexHeader, withCues bool, opts ...ebml.MarshalOption) (segmentDataStart, durationElementPos, cuesSeekPositionPos uint64, err error) {
 	infoPos := new(uint64)
 	tracksPos := new(uint64)
 	header.Segment.SeekHead = &seekHeadFixed{}
@@ -62,13 +62,36 @@ func setSeekHead(header *flexHeader, withCues bool, opts ...ebml.MarshalOption) 
 
 	var buf bytes.Buffer
 	if err := ebml.Marshal(header, &buf, optsWithHook...); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	// The Void (reserved for Cues) starts right after the header.
 	// Its position relative to segment data start is the SeekPosition for Cues.
 	if cuesPos != nil {
 		*cuesPos = uint64(buf.Len()) - segmentPos
+
+		// Locate the SeekPosition data bytes of the Cues Seek entry so they can
+		// be overwritten in place when the Cues are relocated.
+		// Wire layout of the Seek entry:
+		//   SeekID ID (0x53 0xAB) + 1-byte VINT size + Cues Element ID
+		//   (0x1C 0x53 0xBB 0x6B, 4 bytes) + SeekPosition ID (0x53 0xAC)
+		//   + size VINT (0x88, fixed by seekFixed's size=8) + 8 data bytes.
+		// The scan returns the data offset, which is what the relocation code
+		// rewrites.
+		cuesID := ebml.ElementCues.Bytes()
+		cuesSeekPattern := bytes.Join([][]byte{
+			ebml.ElementSeekID.Bytes(),
+			{0x80 | byte(len(cuesID))},
+			cuesID,
+			ebml.ElementSeekPosition.Bytes(),
+		}, nil)
+		idx := bytes.Index(buf.Bytes(), cuesSeekPattern)
+		if idx < 0 {
+			return 0, 0, 0, ErrCuesSeekEntryNotFound
+		}
+		// Skip the SeekPosition element ID (end of pattern) and its one-byte
+		// size VINT (always 0x88 for the fixed size=8 field) to reach the data.
+		cuesSeekPositionPos = uint64(idx) + uint64(len(cuesSeekPattern)) + 1
 	}
 
 	// Find Duration element position by scanning the temporary buffer.
@@ -81,5 +104,5 @@ func setSeekHead(header *flexHeader, withCues bool, opts ...ebml.MarshalOption) 
 		durationElementPos = uint64(idx)
 	}
 
-	return segmentPos, durationElementPos, nil
+	return segmentPos, durationElementPos, cuesSeekPositionPos, nil
 }
